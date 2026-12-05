@@ -3,6 +3,7 @@ package com.microsoft.codepush.react;
 import android.os.Build;
 
 import org.json.JSONObject;
+import org.json.JSONException;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -20,12 +21,26 @@ public class CodePushUpdateManager {
 
     private String mDocumentsDirectory;
 
+    /*
+     * Allows the caller (the native module) to observe the live HTTP connection so
+     * it can be cancelled when a higher-priority (mandatory) download preempts it.
+     */
+    public interface ConnectionRegistration {
+        void onConnectionCreated(HttpURLConnection connection);
+    }
+
     public CodePushUpdateManager(String documentsDirectory) {
         mDocumentsDirectory = documentsDirectory;
     }
 
     private String getDownloadFilePath() {
         return CodePushUtils.appendPathComponent(getCodePushPath(), CodePushConstants.DOWNLOAD_FILE_NAME);
+    }
+
+    private String getPartialDownloadFilePath(String packageHash) {
+        return CodePushUtils.appendPathComponent(
+                getCodePushPath(),
+                CodePushConstants.DOWNLOAD_FILE_NAME + "." + packageHash + ".partial");
     }
 
     private String getUnzippedFolderPath() {
@@ -58,9 +73,156 @@ public class CodePushUpdateManager {
         try {
             return CodePushUtils.getJsonObjectFromFile(statusFilePath);
         } catch (IOException e) {
-            // Should not happen.
-            throw new CodePushUnknownException("Error getting current package info", e);
+            // The status file is malformed (typically a truncated write after a kill).
+            // Salvage its intact prefix instead of treating the whole update history
+            // as if it never existed.
+            CodePushUtils.log("Current package info is malformed; attempting to salvage the intact prefix.");
+            JSONObject salvaged = salvageStatusFile(statusFilePath);
+            try {
+                updateCurrentPackageInfo(salvaged);
+            } catch (RuntimeException rewriteError) {
+                CodePushUtils.log("Could not rewrite salvaged package info: " + rewriteError.getMessage());
+            }
+            return salvaged;
         }
+    }
+
+    /*
+     * Rebuilds the status object from whatever key/value pairs are still readable.
+     * A truncated trailing entry is dropped ("bad tail") while earlier, complete
+     * entries such as the previous package pointer are preserved.
+     */
+    private JSONObject salvageStatusFile(String statusFilePath) {
+        JSONObject salvaged = new JSONObject();
+        String content;
+        try {
+            content = FileUtils.readFileToString(statusFilePath).trim();
+        } catch (IOException readError) {
+            return salvaged;
+        }
+
+        if (!content.startsWith("{")) {
+            return salvaged;
+        }
+
+        int index = 1;
+        while (index < content.length()) {
+            while (index < content.length() && Character.isWhitespace(content.charAt(index))) {
+                index++;
+            }
+
+            if (index >= content.length() || content.charAt(index) == '}') {
+                break;
+            }
+
+            if (content.charAt(index) != '"') {
+                break;
+            }
+
+            int keyEnd = findJsonStringEnd(content, index);
+            if (keyEnd < 0) {
+                break;
+            }
+
+            String key;
+            try {
+                key = new org.json.JSONTokener(content.substring(index, keyEnd)).nextValue().toString();
+            } catch (JSONException e) {
+                break;
+            }
+
+            int cursor = keyEnd;
+            while (cursor < content.length() && Character.isWhitespace(content.charAt(cursor))) {
+                cursor++;
+            }
+            if (cursor >= content.length() || content.charAt(cursor) != ':') {
+                break;
+            }
+            cursor++;
+            while (cursor < content.length() && Character.isWhitespace(content.charAt(cursor))) {
+                cursor++;
+            }
+
+            int valueEnd = findJsonValueEnd(content, cursor);
+            if (valueEnd < 0) {
+                break;
+            }
+
+            try {
+                Object value = new org.json.JSONTokener(content.substring(cursor, valueEnd)).nextValue();
+                CodePushUtils.setJSONValueForKey(salvaged, key, value);
+            } catch (JSONException e) {
+                break;
+            }
+
+            index = valueEnd;
+            while (index < content.length() && Character.isWhitespace(content.charAt(index))) {
+                index++;
+            }
+            if (index < content.length() && content.charAt(index) == ',') {
+                index++;
+                continue;
+            } else {
+                break;
+            }
+        }
+
+        return salvaged;
+    }
+
+    private int findJsonStringEnd(String text, int start) {
+        boolean escaped = false;
+        for (int index = start + 1; index < text.length(); index++) {
+            char character = text.charAt(index);
+            if (escaped) {
+                escaped = false;
+            } else if (character == '\\') {
+                escaped = true;
+            } else if (character == '"') {
+                return index + 1;
+            }
+        }
+        return -1;
+    }
+
+    private int findJsonValueEnd(String text, int start) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+
+        for (int index = start; index < text.length(); index++) {
+            char character = text.charAt(index);
+
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (character == '\\') {
+                    escaped = true;
+                } else if (character == '"') {
+                    inString = false;
+                    if (depth == 0) {
+                        // Closing quote of a top-level string value.
+                        return index + 1;
+                    }
+                }
+                continue;
+            }
+
+            if (character == '"') {
+                inString = true;
+            } else if (character == '{' || character == '[') {
+                depth++;
+            } else if (character == '}' || character == ']') {
+                depth--;
+                if (depth == 0) {
+                    return index + 1;
+                }
+            } else if ((character == ',' || Character.isWhitespace(character)) && depth == 0) {
+                return index;
+            }
+        }
+
+        return depth == 0 && !inString ? text.length() : -1;
     }
 
     public void updateCurrentPackageInfo(JSONObject packageInfo) {
@@ -146,22 +308,58 @@ public class CodePushUpdateManager {
     public void downloadPackage(JSONObject updatePackage, String expectedBundleFileName,
                                 DownloadProgressCallback progressCallback,
                                 String stringPublicKey) throws IOException {
+        downloadPackage(updatePackage, expectedBundleFileName, progressCallback, stringPublicKey, null);
+    }
+
+    public void downloadPackage(JSONObject updatePackage, String expectedBundleFileName,
+                                DownloadProgressCallback progressCallback,
+                                String stringPublicKey,
+                                ConnectionRegistration connectionRegistration) throws IOException {
         String newUpdateHash = updatePackage.optString(CodePushConstants.PACKAGE_HASH_KEY, null);
         String newUpdateFolderPath = getPackageFolderPath(newUpdateHash);
         String newUpdateMetadataPath = CodePushUtils.appendPathComponent(newUpdateFolderPath, CodePushConstants.PACKAGE_FILE_NAME);
-        if (FileUtils.fileAtPathExists(newUpdateFolderPath)) {
-            // This removes any stale data in newPackageFolderPath that could have been left
-            // uncleared due to a crash or error during the download or install process.
+        String downloadUrlString = updatePackage.optString(CodePushConstants.DOWNLOAD_URL_KEY, null);
+        boolean isZip = false;
+        File downloadFolder = new File(getCodePushPath());
+        downloadFolder.mkdirs();
+
+        /*
+         * A fully materialized package folder means the previous download already
+         * completed and the interruption happened during install. Re-validate it
+         * instead of re-downloading the whole package.
+         */
+        if (FileUtils.fileAtPathExists(newUpdateMetadataPath)) {
+            if (isPackageFolderComplete(newUpdateFolderPath, expectedBundleFileName)) {
+                CodePushUtils.log("Resuming after an interrupted install: complete package contents already exist on disk.");
+                return;
+            }
+
+            // The folder exists but its contents are incomplete; drop it and start fresh.
+            FileUtils.deleteDirectoryAtPath(newUpdateFolderPath);
+        } else if (FileUtils.fileAtPathExists(newUpdateFolderPath)) {
+            // No metadata: this is a half-written folder from a crashed download, not an installed package.
             FileUtils.deleteDirectoryAtPath(newUpdateFolderPath);
         }
 
-        String downloadUrlString = updatePackage.optString(CodePushConstants.DOWNLOAD_URL_KEY, null);
+        /*
+         * Resumable download: bytes are appended to a per-package partial file. If
+         * the process was killed mid-download, the surviving partial file lets the
+         * next attempt continue from an HTTP Range request instead of starting over.
+         */
+        File partialDownloadFile = new File(getPartialDownloadFilePath(newUpdateHash));
+        long resumedBytes = partialDownloadFile.exists() ? partialDownloadFile.length() : 0;
+
+        // Remove the shared, legacy download file left behind by older interrupted downloads.
+        File legacyDownloadFile = new File(getDownloadFilePath());
+        if (legacyDownloadFile.exists()) {
+            legacyDownloadFile.delete();
+        }
+
         HttpURLConnection connection = null;
         BufferedInputStream bin = null;
         FileOutputStream fos = null;
         BufferedOutputStream bout = null;
-        File downloadFile = null;
-        boolean isZip = false;
+        File downloadFile = partialDownloadFile;
 
         // Download the file while checking if it is a zip and notifying client of progress.
         try {
@@ -178,32 +376,35 @@ public class CodePushUpdateManager {
             }
 
             connection.setRequestProperty("Accept-Encoding", "identity");
+            if (resumedBytes > 0) {
+                connection.setRequestProperty("Range", "bytes=" + resumedBytes + "-");
+            }
+            connection.connect();
+            if (connectionRegistration != null) {
+                connectionRegistration.onConnectionCreated(connection);
+            }
+
+            int responseCode = connection.getResponseCode();
+            boolean serverResumed = responseCode == HttpURLConnection.HTTP_PARTIAL;
+            if (resumedBytes > 0 && !serverResumed) {
+                // The server ignored the Range request (e.g. 200 OK with the full body):
+                // discard the stale partial and take the whole response from byte zero.
+                CodePushUtils.log("Server did not honor the resume range; restarting the download.");
+                resumedBytes = 0;
+            }
+
             bin = new BufferedInputStream(connection.getInputStream());
 
-            long totalBytes = connection.getContentLength();
-            long receivedBytes = 0;
-
-            File downloadFolder = new File(getCodePushPath());
-            downloadFolder.mkdirs();
-            downloadFile = new File(downloadFolder, CodePushConstants.DOWNLOAD_FILE_NAME);
-            fos = new FileOutputStream(downloadFile);
+            long totalBytes = connection.getContentLength() + (serverResumed ? resumedBytes : 0);
+            long receivedBytes = serverResumed ? resumedBytes : 0;
+            // Append only for a genuine 206 partial response; otherwise the stream is
+            // opened fresh which truncates any stale bytes before the full body is written.
+            fos = new FileOutputStream(downloadFile, serverResumed);
             bout = new BufferedOutputStream(fos, CodePushConstants.DOWNLOAD_BUFFER_SIZE);
             byte[] data = new byte[CodePushConstants.DOWNLOAD_BUFFER_SIZE];
-            byte[] header = new byte[4];
 
             int numBytesRead = 0;
             while ((numBytesRead = bin.read(data, 0, CodePushConstants.DOWNLOAD_BUFFER_SIZE)) >= 0) {
-                if (receivedBytes < 4) {
-                    for (int i = 0; i < numBytesRead; i++) {
-                        int headerOffset = (int) (receivedBytes) + i;
-                        if (headerOffset >= 4) {
-                            break;
-                        }
-
-                        header[headerOffset] = data[i];
-                    }
-                }
-
                 receivedBytes += numBytesRead;
                 bout.write(data, 0, numBytesRead);
                 progressCallback.call(new DownloadProgress(totalBytes, receivedBytes));
@@ -212,8 +413,6 @@ public class CodePushUpdateManager {
             if (totalBytes != receivedBytes) {
                 throw new CodePushUnknownException("Received " + receivedBytes + " bytes, expected " + totalBytes);
             }
-
-            isZip = ByteBuffer.wrap(header).getInt() == 0x504b0304;
         } catch (MalformedURLException e) {
             throw new CodePushMalformedDataException(downloadUrlString, e);
         } finally {
@@ -227,10 +426,22 @@ public class CodePushUpdateManager {
             }
         }
 
+        // Determine the package type from the finalized file's real header so the
+        // decision is identical whether the bytes arrived in one shot or via resume.
+        isZip = isZipFile(downloadFile);
+
         if (isZip) {
+            // The unzip step expects the canonical download file name.
+            File canonicalDownloadFile = new File(getDownloadFilePath());
+            if (!downloadFile.renameTo(canonicalDownloadFile)) {
+                throw new CodePushUnknownException("Unable to finalize the downloaded package at " +
+                        canonicalDownloadFile.getAbsolutePath() + ".");
+            }
+            downloadFile = canonicalDownloadFile;
+
             // Unzip the downloaded file and then delete the zip
             String unzippedFolderPath = getUnzippedFolderPath();
-            FileUtils.unzipFile(downloadFile, unzippedFolderPath);
+            FileUtils.unzipFile(canonicalDownloadFile, unzippedFolderPath);
             FileUtils.deleteFileOrFolderSilently(downloadFile);
 
             // Merge contents with current update based on the manifest
@@ -305,6 +516,39 @@ public class CodePushUpdateManager {
 
         // Save metadata to the folder.
         CodePushUtils.writeJsonToFile(updatePackage, newUpdateMetadataPath);
+    }
+
+    /*
+     * A package is only considered fully downloaded when both its metadata and the
+     * runnable bundle are present. A half-written folder from a killed process is
+     * therefore never mistaken for a completed update.
+     */
+    private boolean isPackageFolderComplete(String packageFolderPath, String expectedBundleFileName) {
+        File metadataFile = new File(CodePushUtils.appendPathComponent(packageFolderPath, CodePushConstants.PACKAGE_FILE_NAME));
+        if (!metadataFile.exists()) {
+            return false;
+        }
+
+        File bundleFile = new File(CodePushUtils.appendPathComponent(packageFolderPath, expectedBundleFileName));
+        return bundleFile.exists() && bundleFile.length() > 0;
+    }
+
+    private boolean isZipFile(File file) throws IOException {
+        if (!file.exists() || file.length() < 4) {
+            return false;
+        }
+
+        byte[] header = new byte[4];
+        java.io.FileInputStream inputStream = null;
+        try {
+            inputStream = new java.io.FileInputStream(file);
+            int read = inputStream.read(header);
+            return read == 4 && ByteBuffer.wrap(header).getInt() == 0x504b0304;
+        } finally {
+            if (inputStream != null) {
+                inputStream.close();
+            }
+        }
     }
 
     public void installPackage(JSONObject updatePackage, boolean removePendingUpdate) {

@@ -4,11 +4,33 @@ import requestFetchAdapter from "./request-fetch-adapter";
 import { AppState, Platform } from "react-native";
 import log from "./logging";
 import hoistStatics from 'hoist-non-react-statics';
+const updateCoordination = require("./update-coordination");
+const {
+  DownloadRegistry,
+  OperationRegistry,
+  RolloutDecisionStore,
+  withRetry
+} = updateCoordination;
 
 let NativeCodePush = require("react-native").NativeModules.CodePush;
-const PackageMixins = require("./package-mixins")(NativeCodePush);
 
-async function checkForUpdate(deploymentKey = null, handleBinaryVersionMismatchCallback = null) {
+// Module-level guards so that callers from any page/component share the same state.
+const updateCheckRegistry = new OperationRegistry();
+const downloadRegistry = new DownloadRegistry();
+// The default storage keeps canary roll-out decisions sticky for the lifetime of the app session,
+// which guarantees retries cannot move a device in or out of a roll-out.
+const rolloutDecisionStore = new RolloutDecisionStore();
+
+const PackageMixins = require("./package-mixins")(NativeCodePush, { downloadRegistry });
+
+const DEFAULT_UPDATE_CHECK_RETRY_OPTIONS = {
+  maxRetryAttempts: 3,
+  delayBeforeRetry: 2000,
+  maxRetryDelayInterval: 30000,
+  jitterRatio: 0.25
+};
+
+async function checkForUpdate(deploymentKey = null, handleBinaryVersionMismatchCallback = null, retryOptions = null) {
   /*
    * Before we ask the server if an update exists, we
    * need to retrieve three pieces of information from the
@@ -50,7 +72,29 @@ async function checkForUpdate(deploymentKey = null, handleBinaryVersionMismatchC
     }
   }
 
-  const update = await sdk.queryUpdateWithCurrentPackage(queryPackage);
+  const effectiveDeploymentKey = config.deploymentKey;
+  if (!config.clientUniqueId) {
+    // The canary roll-out is keyed on a stable per-device identifier. Without it the
+    // server cannot deterministically include/exclude a device, so surface the misconfig.
+    log("No stable clientUniqueId is available; canary roll-out targeting cannot be enforced reliably.");
+  }
+  const updateCheckKey = `check:${effectiveDeploymentKey || "default"}`;
+  /*
+   * Two pages may trigger an update check at the same time. Coalesce identical
+   * checks into a single in-flight request instead of racing the same package
+   * through the pipeline twice.
+   */
+  const update = await updateCheckRegistry.run(updateCheckKey, () =>
+    /*
+     * Recoverable transport failures are retried with exponential back-off and
+     * jitter so retries stay spread out instead of thundering at the service.
+     * Definitive (non-recoverable) responses still fail fast.
+     */
+    withRetry(
+      () => sdk.queryUpdateWithCurrentPackage(queryPackage),
+      retryOptions ? { ...DEFAULT_UPDATE_CHECK_RETRY_OPTIONS, ...retryOptions } : DEFAULT_UPDATE_CHECK_RETRY_OPTIONS
+    )
+  );
 
   /*
    * There are four cases where checkForUpdate will resolve to null:
@@ -80,8 +124,25 @@ async function checkForUpdate(deploymentKey = null, handleBinaryVersionMismatchC
       }
     }
 
+    if (!update) {
+      // Record that this device is currently outside the roll-out so a later flipped
+      // response cannot hand the package to an unselected device.
+      await rolloutDecisionStore.evaluate(effectiveDeploymentKey, null);
+    }
+
     return null;
   } else {
+    /*
+     * Honor the sticky canary roll-out verdict: once this device has been told
+     * it is outside the roll-out (or allowed for a specific package), retried
+     * or duplicate checks cannot flip that verdict mid-session.
+     */
+    const allowedUpdate = await rolloutDecisionStore.evaluate(effectiveDeploymentKey, update);
+    if (!allowedUpdate) {
+      log("The update is withheld from this device by the sticky roll-out decision.");
+      return null;
+    }
+
     const remotePackage = { ...update, ...PackageMixins.remote(sdk.reportStatusDownload) };
     remotePackage.failedInstall = await NativeCodePush.isFailedUpdate(remotePackage.packageHash);
     remotePackage.deploymentKey = deploymentKey || nativeConfig.deploymentKey;
@@ -366,6 +427,7 @@ async function syncInternal(options = {}, syncStatusChangeCallback, downloadProg
     deploymentKey: null,
     ignoreFailedUpdates: true,
     rollbackRetryOptions: null,
+    updateCheckRetryOptions: null,
     installMode: CodePush.InstallMode.ON_NEXT_RESTART,
     mandatoryInstallMode: CodePush.InstallMode.IMMEDIATE,
     minimumBackgroundDuration: 0,
@@ -416,9 +478,22 @@ async function syncInternal(options = {}, syncStatusChangeCallback, downloadProg
     await CodePush.notifyApplicationReady();
 
     syncStatusChangeCallback(CodePush.SyncStatus.CHECKING_FOR_UPDATE);
-    const remotePackage = await checkForUpdate(syncOptions.deploymentKey, handleBinaryVersionMismatchCallback);
+    const remotePackage = await checkForUpdate(
+      syncOptions.deploymentKey,
+      handleBinaryVersionMismatchCallback,
+      syncOptions.updateCheckRetryOptions
+    );
 
     const doDownloadAndInstall = async () => {
+      // Do not re-download a package that is already installed and waiting for
+      // the post-restart confirmation (notifyApplicationReady).
+      const pendingPackage = await getUpdateMetadata(CodePush.UpdateState.PENDING);
+      if (pendingPackage && remotePackage && pendingPackage.packageHash === remotePackage.packageHash) {
+        log(`Update ${remotePackage.packageHash} is already pending; reusing the installed package.`);
+        syncStatusChangeCallback(CodePush.SyncStatus.UPDATE_INSTALLED);
+        return CodePush.SyncStatus.UPDATE_INSTALLED;
+      }
+
       syncStatusChangeCallback(CodePush.SyncStatus.DOWNLOADING_PACKAGE);
       const localPackage = await remotePackage.download(downloadProgressCallback);
 

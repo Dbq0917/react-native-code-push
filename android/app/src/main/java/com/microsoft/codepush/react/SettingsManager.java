@@ -24,11 +24,110 @@ public class SettingsManager {
         try {
             return new JSONArray(failedUpdatesString);
         } catch (JSONException e) {
-            // Unrecognized data format, clear and replace with expected format.
-            JSONArray emptyArray = new JSONArray();
-            mSettings.edit().putString(CodePushConstants.FAILED_UPDATES_KEY, emptyArray.toString()).commit();
-            return emptyArray;
+            // The history is truncated at the first malformed entry instead of being
+            // wiped wholesale, so valid records earlier in the history are preserved.
+            JSONArray salvaged = salvageJsonArrayPrefix(failedUpdatesString);
+            mSettings.edit().putString(CodePushConstants.FAILED_UPDATES_KEY, salvaged.toString()).commit();
+            return salvaged;
         }
+    }
+
+    /*
+     * Reads as many well-formed JSON objects as possible from the front of a
+     * serialized array. Everything from the first broken entry onward is the
+     * "bad tail" and is dropped, keeping the intact prefix of the history.
+     */
+    private JSONArray salvageJsonArrayPrefix(String serializedArray) {
+        JSONArray salvaged = new JSONArray();
+        if (serializedArray == null) {
+            return salvaged;
+        }
+
+        String trimmed = serializedArray.trim();
+        if (!trimmed.startsWith("[")) {
+            return salvaged;
+        }
+
+        int index = 1;
+        int length = trimmed.length();
+        while (index < length) {
+            while (index < length && Character.isWhitespace(trimmed.charAt(index))) {
+                index++;
+            }
+
+            if (index >= length || trimmed.charAt(index) == ']') {
+                break;
+            }
+
+            int valueEnd = findJsonValueEnd(trimmed, index);
+            if (valueEnd < 0) {
+                break;
+            }
+
+            try {
+                salvaged.put(new JSONObject(trimmed.substring(index, valueEnd)));
+            } catch (JSONException e) {
+                break;
+            }
+
+            index = valueEnd;
+            while (index < length && Character.isWhitespace(trimmed.charAt(index))) {
+                index++;
+            }
+
+            if (index < length && trimmed.charAt(index) == ',') {
+                index++;
+                continue;
+            }
+
+            break;
+        }
+
+        return salvaged;
+    }
+
+    /*
+     * Returns the index immediately after the JSON value beginning at start,
+     * accounting for nested objects/arrays and strings, or -1 if it is truncated.
+     */
+    private int findJsonValueEnd(String text, int start) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+
+        for (int index = start; index < text.length(); index++) {
+            char character = text.charAt(index);
+
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (character == '\\') {
+                    escaped = true;
+                } else if (character == '"') {
+                    inString = false;
+                    if (depth == 0) {
+                        // Closing quote of a top-level string value.
+                        return index + 1;
+                    }
+                }
+                continue;
+            }
+
+            if (character == '"') {
+                inString = true;
+            } else if (character == '{' || character == '[') {
+                depth++;
+            } else if (character == '}' || character == ']') {
+                depth--;
+                if (depth == 0) {
+                    return index + 1;
+                }
+            } else if ((character == ',' || Character.isWhitespace(character)) && depth == 0) {
+                return index;
+            }
+        }
+
+        return depth == 0 && !inString ? text.length() : -1;
     }
 
     public JSONObject getPendingUpdate() {
@@ -40,9 +139,11 @@ public class SettingsManager {
         try {
             return new JSONObject(pendingUpdateString);
         } catch (JSONException e) {
-            // Should not happen.
+            // Only the corrupt pending record is removed; the rest of the stored
+            // update history (failed updates, rollback info) is left untouched.
             CodePushUtils.log("Unable to parse pending update metadata " + pendingUpdateString +
                     " stored in SharedPreferences");
+            mSettings.edit().remove(CodePushConstants.PENDING_UPDATE_KEY).commit();
             return null;
         }
     }

@@ -10,9 +10,23 @@ operationQueue:(dispatch_queue_t)operationQueue
 progressCallback:(void (^)(long long, long long))progressCallback
 doneCallback:(void (^)(BOOL))doneCallback
 failCallback:(void (^)(NSError *err))failCallback {
+    // Append when a partial file already exists so an interrupted download can
+    // resume from where it stopped instead of re-downloading the whole package.
+    unsigned long long existingLength = 0;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:downloadFilePath]) {
+        NSError *attributesError = nil;
+        NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:downloadFilePath
+                                                                                    error:&attributesError];
+        if (!attributesError) {
+            existingLength = [attributes fileSize];
+        }
+    }
+
+    self.downloadFilePath = downloadFilePath;
+    self.resumeBytes = existingLength;
     self.outputFileStream = [NSOutputStream outputStreamToFileAtPath:downloadFilePath
-                                                              append:NO];
-    self.receivedContentLength = 0;
+                                                             append:(existingLength > 0)];
+    self.receivedContentLength = existingLength;
     self.operationQueue = operationQueue;
     self.progressCallback = progressCallback;
     self.doneCallback = doneCallback;
@@ -22,9 +36,14 @@ failCallback:(void (^)(NSError *err))failCallback {
 
 - (void)download:(NSString *)url {
     self.downloadUrl = url;
-    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:url]
-                                             cachePolicy:NSURLRequestUseProtocolCachePolicy
-                                         timeoutInterval:60.0];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+                                                           cachePolicy:NSURLRequestUseProtocolCachePolicy
+                                                       timeoutInterval:60.0];
+    if (self.resumeBytes > 0) {
+        // Ask the server for the remaining bytes of the partially downloaded file.
+        [request setValue:[NSString stringWithFormat:@"bytes=%llu-", self.resumeBytes]
+       forHTTPHeaderField:@"Range"];
+    }
     NSURLConnection *connection = [[NSURLConnection alloc] initWithRequest:request
                                                                   delegate:self
                                                           startImmediately:NO];
@@ -58,14 +77,30 @@ failCallback:(void (^)(NSError *err))failCallback {
             self.failCallback(err);
             return;
         }
+
+        if (self.resumeBytes > 0 && statusCode != 206) {
+            // The server ignored the Range request and is sending the complete body again.
+            // Truncate the stale partial bytes and take the response from the beginning.
+            [self.outputFileStream close];
+            self.outputFileStream = [NSOutputStream outputStreamToFileAtPath:self.downloadFilePath
+                                                                      append:NO];
+            self.receivedContentLength = 0;
+            self.resumeBytes = 0;
+        }
     }
     
-    self.expectedContentLength = response.expectedContentLength;
+    if (self.resumeBytes > 0) {
+        // For a 206 partial response, expectedContentLength only counts the remaining
+        // bytes, so add the already-stored prefix to keep the progress total correct.
+        self.expectedContentLength = response.expectedContentLength + (long long)self.resumeBytes;
+    } else {
+        self.expectedContentLength = response.expectedContentLength;
+    }
     [self.outputFileStream open];
 }
 
 - (void)connection:(NSURLConnection *)connection didReceiveData:(NSData *)data {
-    if (self.receivedContentLength < 4) {
+    if (self.resumeBytes == 0 && self.receivedContentLength < 4) {
         for (int i = 0; i < [data length]; i++) {
             int headerOffset = (int)self.receivedContentLength + i;
             if (headerOffset >= 4) {
@@ -123,7 +158,18 @@ failCallback:(void (^)(NSError *err))failCallback {
         assert(self.receivedContentLength == self.expectedContentLength);
     }
 
-    BOOL isZip = _header[0] == 'P' && _header[1] == 'K' && _header[2] == 3 && _header[3] == 4;
+    // Determine the package type from the finalized file's real header so the
+    // decision is identical whether the bytes arrived in one shot or via resume.
+    BOOL isZip = NO;
+    NSFileHandle *fileHandle = [NSFileHandle fileHandleForReadingAtPath:self.downloadFilePath];
+    if (fileHandle) {
+        NSData *magic = [fileHandle readDataOfLength:4];
+        [fileHandle closeFile];
+        if (magic.length == 4) {
+            const char *magicBytes = [magic bytes];
+            isZip = magicBytes[0] == 'P' && magicBytes[1] == 'K' && magicBytes[2] == 3 && magicBytes[3] == 4;
+        }
+    }
     self.doneCallback(isZip);
 }
 

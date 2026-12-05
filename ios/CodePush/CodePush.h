@@ -113,6 +113,8 @@
 @property (strong) NSOutputStream *outputFileStream;
 @property long long expectedContentLength;
 @property long long receivedContentLength;
+@property unsigned long long resumeBytes;
+@property (copy) NSString *downloadFilePath;
 @property dispatch_queue_t operationQueue;
 @property (copy) void (^progressCallback)(long long, long long);
 @property (copy) void (^doneCallback)(BOOL);
@@ -156,6 +158,11 @@ failCallback:(void (^)(NSError *err))failCallback;
                        error:(NSError **)error;
 
 + (NSString *)getPackageFolderPath:(NSString *)packageHash;
+
++ (NSString *)getPartialDownloadFilePath:(NSString *)packageHash;
+
++ (BOOL)isPackageFolderComplete:(NSString *)packageFolderPath
+          expectedBundleFileName:(NSString *)expectedBundleFileName;
 
 + (BOOL)installPackage:(NSDictionary *)updatePackage
    removePendingUpdate:(BOOL)removePendingUpdate

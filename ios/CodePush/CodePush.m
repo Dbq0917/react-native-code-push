@@ -71,6 +71,10 @@ static BOOL isRunningBinaryVersion = NO;
 static BOOL needToReportRollback = NO;
 static BOOL testConfigurationFlag = NO;
 
+// Tracks package hashes with a download in flight so the same package is never
+// enqueued twice (e.g. when two pages independently trigger an update check).
+static NSMutableSet<NSString *> *downloadingHashes = nil;
+
 // These values are used to save the NS bundle, name, extension and subdirectory
 // for the JS bundle in the binary.
 static NSBundle *bundleResourceBundle = nil;
@@ -400,6 +404,19 @@ static NSString *const LatestRollbackCountKey = @"count";
     NSUserDefaults *preferences = [NSUserDefaults standardUserDefaults];
     NSDictionary *pendingUpdate = [preferences objectForKey:PendingUpdateKey];
     if (pendingUpdate) {
+        NSString *pendingHash = pendingUpdate[PendingUpdateHashKey];
+        NSString *pendingFolderPath = [CodePushPackage getPackageFolderPath:pendingHash];
+        if (![CodePushPackage isPackageFolderComplete:pendingFolderPath
+                                 expectedBundleFileName:[bundleResourceName stringByAppendingPathExtension:bundleResourceExtension]]) {
+            // A half-written package must never be treated as a completed update.
+            // Drop only this corrupt pending record and fall back to the previous bundle;
+            // the rest of the stored history is left untouched.
+            CPLog(@"Pending update is incomplete on disk; discarding the bad pending record instead of running it.");
+            [CodePush removePendingUpdate];
+            [CodePushPackage rollbackPackage];
+            return;
+        }
+
         _isFirstRunAfterUpdate = YES;
         BOOL updateIsLoading = [pendingUpdate[PendingUpdateIsLoadingKey] boolValue];
         if (updateIsLoading) {
@@ -712,6 +729,28 @@ RCT_EXPORT_METHOD(downloadUpdate:(NSDictionary*)updatePackage
                         rejecter:(RCTPromiseRejectBlock)reject)
 {
     NSDictionary *mutableUpdatePackage = [updatePackage mutableCopy];
+    NSString *packageHash = mutableUpdatePackage[PackageHashKey];
+
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        downloadingHashes = [NSMutableSet set];
+    });
+
+    @synchronized (downloadingHashes) {
+        if (packageHash && [downloadingHashes containsObject:packageHash]) {
+            // The JS layer joins the in-flight download; reaching here means a duplicate
+            // request slipped through, so reject it instead of downloading the package twice.
+            CPLog(@"Download of update %@ is already in progress; rejecting the duplicate request.", packageHash);
+            NSError *duplicateError = [CodePushErrorUtils errorWithMessage:
+                [NSString stringWithFormat:@"An update with hash %@ is already being downloaded.", packageHash]];
+            reject([NSString stringWithFormat:@"%lu", (long)duplicateError.code], duplicateError.localizedDescription, duplicateError);
+            return;
+        }
+        if (packageHash) {
+            [downloadingHashes addObject:packageHash];
+        }
+    }
+
     NSURL *binaryBundleURL = [CodePush binaryBundleURL];
     if (binaryBundleURL != nil) {
         [mutableUpdatePackage setValue:[CodePushUpdateUtils modifiedDateStringOfFileAtURL:binaryBundleURL]
@@ -749,6 +788,9 @@ RCT_EXPORT_METHOD(downloadUpdate:(NSDictionary*)updatePackage
         }
         // The download completed
         doneCallback:^{
+            @synchronized (downloadingHashes) {
+                [downloadingHashes removeObject:packageHash];
+            }
             NSError *err;
             NSDictionary *newPackage = [CodePushPackage getPackage:mutableUpdatePackage[PackageHashKey] error:&err];
 
@@ -759,6 +801,9 @@ RCT_EXPORT_METHOD(downloadUpdate:(NSDictionary*)updatePackage
         }
         // The download failed
         failCallback:^(NSError *err) {
+            @synchronized (downloadingHashes) {
+                [downloadingHashes removeObject:packageHash];
+            }
             if ([CodePushErrorUtils isCodePushError:err]) {
                 [self saveFailedUpdate:mutableUpdatePackage];
             }

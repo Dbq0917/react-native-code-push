@@ -30,12 +30,15 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.HttpURLConnection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class CodePushNativeModule extends ReactContextBaseJavaModule {
     private String mBinaryContentsHash = null;
@@ -51,6 +54,12 @@ public class CodePushNativeModule extends ReactContextBaseJavaModule {
     private  boolean _allowed = true;
     private  boolean _restartInProgress = false;
     private  ArrayList<Boolean> _restartQueue = new ArrayList<>();
+
+    // Guards against duplicate native downloads of the same package hash and lets a
+    // mandatory update preempt an optional one already in flight.
+    private final Set<String> mDownloadingHashes = ConcurrentHashMap.newKeySet();
+    private volatile HttpURLConnection mActiveDownloadConnection = null;
+    private volatile boolean mActiveDownloadIsMandatory = false;
 
     public CodePushNativeModule(ReactApplicationContext reactContext, CodePush codePush, CodePushUpdateManager codePushUpdateManager, CodePushTelemetryManager codePushTelemetryManager, SettingsManager settingsManager) {
         super(reactContext);
@@ -289,6 +298,30 @@ public class CodePushNativeModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void downloadUpdate(final ReadableMap updatePackage, final boolean notifyProgress, final Promise promise) {
+        final String packageHash = CodePushUtils.tryGetString(updatePackage, CodePushConstants.PACKAGE_HASH_KEY);
+        final boolean isMandatory = updatePackage.hasKey("isMandatory") && updatePackage.getBoolean("isMandatory");
+
+        if (packageHash != null && mDownloadingHashes.contains(packageHash)) {
+            // The same package must never be downloaded twice concurrently; the JS layer joins
+            // the in-flight download, so reaching here means a stale/duplicate request.
+            CodePushUtils.log("Download of update " + packageHash + " is already in progress; rejecting the duplicate request.");
+            promise.reject(CodePushConstants.DOWNLOAD_PROGRESS_EVENT_NAME,
+                    new CodePushUnknownException("An update with hash " + packageHash + " is already being downloaded."));
+            return;
+        }
+
+        if (isMandatory && mActiveDownloadConnection != null && !mActiveDownloadIsMandatory) {
+            // Mandatory packages jump the queue: cancel the optional in-flight download. Its
+            // partial file is retained and reused when that optional update is retried.
+            CodePushUtils.log("Mandatory update " + packageHash + " is preempting the current optional download.");
+            mActiveDownloadConnection.disconnect();
+        }
+
+        if (packageHash != null) {
+            mDownloadingHashes.add(packageHash);
+        }
+        mActiveDownloadIsMandatory = isMandatory;
+
         AsyncTask<Void, Void, Void> asyncTask = new AsyncTask<Void, Void, Void>() {
             @Override
             protected Void doInBackground(Void... params) {
@@ -339,7 +372,12 @@ public class CodePushNativeModule extends ReactContextBaseJavaModule {
                                     .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
                                     .emit(CodePushConstants.DOWNLOAD_PROGRESS_EVENT_NAME, latestDownloadProgress.createWritableMap());
                         }
-                    }, mCodePush.getPublicKey());
+                    }, mCodePush.getPublicKey(), new CodePushUpdateManager.ConnectionRegistration() {
+                        @Override
+                        public void onConnectionCreated(HttpURLConnection connection) {
+                            mActiveDownloadConnection = connection;
+                        }
+                    });
 
                     JSONObject newPackage = mUpdateManager.getPackage(CodePushUtils.tryGetString(updatePackage, CodePushConstants.PACKAGE_HASH_KEY));
                     promise.resolve(CodePushUtils.convertJsonObjectToWritable(newPackage));
@@ -350,6 +388,12 @@ public class CodePushNativeModule extends ReactContextBaseJavaModule {
                 } catch (IOException | CodePushUnknownException e) {
                     CodePushUtils.log(e);
                     promise.reject(e);
+                } finally {
+                    if (packageHash != null) {
+                        mDownloadingHashes.remove(packageHash);
+                    }
+                    mActiveDownloadConnection = null;
+                    mActiveDownloadIsMandatory = false;
                 }
 
                 return null;
@@ -432,9 +476,9 @@ public class CodePushNativeModule extends ReactContextBaseJavaModule {
                         promise.resolve(CodePushUtils.convertJsonObjectToWritable(currentPackage));
                     }
                 } catch (CodePushMalformedDataException e) {
-                    // We need to recover the app in case 'codepush.json' is corrupted
+                    // A corrupt status file is already salvaged (only its malformed tail is
+                    // dropped), so there is no longer any reason to wipe the whole history.
                     CodePushUtils.log(e.getMessage());
-                    clearUpdates();
                     promise.resolve(null);
                 } catch(CodePushUnknownException e) {
                     CodePushUtils.log(e);

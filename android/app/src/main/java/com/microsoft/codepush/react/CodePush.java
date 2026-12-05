@@ -254,9 +254,9 @@ public class CodePush implements ReactPackage {
         try {
             packageFilePath = mUpdateManager.getCurrentPackageBundlePath(this.mAssetsBundleFileName);
         } catch (CodePushMalformedDataException e) {
-            // We need to recover the app in case 'codepush.json' is corrupted
+            // The status file self-heals by dropping only its malformed tail; on the rare
+            // path that still fails, fall back to the binary bundle without erasing history.
             CodePushUtils.log(e.getMessage());
-            clearUpdates();
         }
 
         if (packageFilePath == null) {
@@ -300,9 +300,9 @@ public class CodePush implements ReactPackage {
             try {
                 packageMetadata = this.mUpdateManager.getCurrentPackage();
             } catch (CodePushMalformedDataException e) {
-                // We need to recover the app in case 'codepush.json' is corrupted
+                // A corrupt status file is already salvaged (only its malformed tail is
+                // dropped), so the intact update history must not be erased wholesale.
                 CodePushUtils.log(e);
-                clearUpdates();
                 return;
             }
             if (packageMetadata == null || !isPackageBundleLatest(packageMetadata) && hasBinaryVersionChanged(packageMetadata)) {

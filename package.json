@@ -18,6 +18,7 @@
     "prebuild:tests": "npm run clean && npm run tslint",
     "build:tests": "tsc",
     "test": "npm run build:tests && npm run test:setup && npm run test:fast",
+    "test:unit": "node --test \"test/unit/**/*.test.js\"",
     "test:android": "npm run build:tests && npm run test:setup:android && npm run test:fast:android",
     "test:ios": "npm run build:tests && npm run test:setup:ios && npm run test:fast:ios",
     "test:setup": "mocha --recursive bin/test --android --ios --setup",

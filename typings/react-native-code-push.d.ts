@@ -144,6 +144,38 @@ export interface SyncOptions {
      * one or more of the default values.
      */
     rollbackRetryOptions?: RollbackRetryOptions;
+
+    /**
+     * Controls the exponential back-off (with jitter) used when an update check fails
+     * because of a recoverable transport condition (network timeout, HTTP 408/429/5xx).
+     * Mandatory updates are not throttled by this back-off. Defaults to a small,
+     * jittered retry window so a fleet of devices does not retry in lock-step.
+     */
+    updateCheckRetryOptions?: UpdateCheckRetryOptions;
+}
+
+export interface UpdateCheckRetryOptions {
+    /**
+     * Maximum number of retries after the initial attempt. Defaults to `3`.
+     */
+    maxRetryAttempts?: number;
+
+    /**
+     * Base delay in milliseconds before the first retry; subsequent attempts back off
+     * exponentially up to `maxRetryDelayInterval`. Defaults to `2000`.
+     */
+    delayBeforeRetry?: number;
+
+    /**
+     * Upper bound in milliseconds for the exponential back-off. Defaults to `30000`.
+     */
+    maxRetryDelayInterval?: number;
+
+    /**
+     * Fraction (0 to 1) of the current back-off used as randomized jitter to spread
+     * simultaneous retries apart. Defaults to `0.25`.
+     */
+    jitterRatio?: number;
 }
 
 export interface UpdateDialog {
